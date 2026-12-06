@@ -21,6 +21,7 @@ import socket
 import sys
 import time
 from enum import Enum, auto
+from types import SimpleNamespace
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +84,23 @@ STATUS_ACTIVE  = "ACTIVE"
 STATUS_STAND   = "STAND"
 STATUS_BUSTED  = "BUSTED"
 STATUS_BJ      = "BLACKJACK"
+
+# Player connection states
+CONN_DISCONNECTED             = "DISCONNECTED"
+CONN_CONNECTED                = "CONNECTED"
+CONN_TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
+
+# Default grace period (seconds) to hold game state for a disconnected player
+DEFAULT_RECONNECT_GRACE = 60
+
+# FSM states representing an active game/round worth preserving on socket drop
+ACTIVE_GAME_STATES = {
+    ServerFSM.BETTING,
+    ServerFSM.DEALING,
+    ServerFSM.PLAYER_TURN,
+    ServerFSM.ALL_PLAYERS_DONE,
+    ServerFSM.DEALER_TURN,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -259,22 +277,36 @@ class PlayerSession:
     """
 
     def __init__(self, player_id):
-        self.player_id = player_id
-        self.name      = player_id
-        self.balance   = 0
-        self.sock      = None
-        self.buf_in    = ""
-        self.buf_out   = b""
-        self.hands     = []
-        self.bet       = 0
-        self.connected = False
-        self.ready     = False
+        self.player_id        = player_id
+        self.name             = player_id
+        self.balance          = 0
+        self.sock             = None
+        self.buf_in           = ""
+        self.buf_out          = b""
+        self.hands            = []
+        self.bet              = 0
+        self.connected        = False
+        self.ready            = False
+        self.connection_state = CONN_DISCONNECTED
+        self.disconnected_at  = None
 
     def reset_round(self):
         """Clear per-round hand data while keeping balance and identity."""
         self.hands = []
         self.bet   = 0
         self.ready = False
+
+    def reset_session(self):
+        """Reset full player session when leaving or timing out."""
+        self.name             = self.player_id
+        self.balance          = 0
+        self.sock             = None
+        self.buf_in           = ""
+        self.buf_out          = b""
+        self.connected        = False
+        self.connection_state = CONN_DISCONNECTED
+        self.disconnected_at  = None
+        self.reset_round()
 
     def make_hand(self, cards, bet):
         """
@@ -308,11 +340,13 @@ class PlayerSession:
         """
         total_bet = sum(h.get("bet", 0) for h in self.hands) if self.hands else self.bet
         return {
-            "player_id": self.player_id,
-            "name":      self.name,
-            "balance":   self.balance,
-            "bet":       total_bet,
-            "hands":     [
+            "player_id":        self.player_id,
+            "name":             self.name,
+            "balance":          self.balance,
+            "bet":              total_bet,
+            "ready":            self.ready,
+            "connection_state": self.connection_state,
+            "hands":            [
                 {
                     "cards":  h["cards"],
                     "score":  h["score"],
@@ -377,6 +411,45 @@ class GameState:
     def connected_count(self):
         """Return the number of currently connected players."""
         return len(self.connected_players())
+
+    def temporarily_disconnected_players(self):
+        """Return list of PlayerSession objects currently in the reconnect grace window."""
+        return [
+            p for p in self.players.values()
+            if not p.connected and p.connection_state == CONN_TEMPORARILY_DISCONNECTED
+        ]
+
+    def paused_for_disconnect(self):
+        """Return True if an active game is paused waiting for a dropped player."""
+        return (
+            self.fsm_state in ACTIVE_GAME_STATES
+            and bool(self.temporarily_disconnected_players())
+        )
+
+    def abort_active_round(self):
+        """
+        Cleanly abort an interrupted round, refunding active-round wagers
+        for hands already dealt, and clear table cards/turn state.
+        """
+        if self.fsm_state in (
+            ServerFSM.DEALING,
+            ServerFSM.PLAYER_TURN,
+            ServerFSM.ALL_PLAYERS_DONE,
+            ServerFSM.DEALER_TURN,
+        ):
+            for p in self.players.values():
+                if p.hands:
+                    p.balance += sum(h.get("bet", 0) for h in p.hands)
+
+        self.deck         = []
+        self.dealer_hand  = []
+        self.dealer_hole  = None
+        self.dealer_up    = None
+        self.dealer_score = 0
+        self.current_turn = None
+        self.turn_index   = 0
+        for p in self.players.values():
+            p.reset_round()
 
     def deal_card(self):
         """
@@ -458,48 +531,73 @@ class BlackjackServer:
     which is safe to mutate without locks because only one thread exists.
     """
 
-    def __init__(self, port):
-        self.port    = port
-        self.sel     = selectors.DefaultSelector()
-        self.game    = GameState()
-        # Map from socket fileno -> player_id (or "server" for the listen sock)
-        self.sock_to_player = {}
+    def __init__(self, port, reconnect_grace=DEFAULT_RECONNECT_GRACE):
+        self.port            = port
+        self.reconnect_grace = reconnect_grace
+        self.sel             = selectors.DefaultSelector()
+        self.game            = GameState()
+        # Map from socket fileno -> player_id
+        self.sock_to_player  = {}
+        # Newly accepted sockets awaiting CONNECT: fileno -> SimpleNamespace(sock, buf_in, buf_out)
+        self.pending_conns   = {}
 
     # ------------------------------------------------------------------
     # Network Send / Receive
     # ------------------------------------------------------------------
 
-    def _queue_send(self, player_id, msg):
+    def _get_conn_obj(self, conn_key):
+        """Return the connection object (PlayerSession or pending record) for conn_key."""
+        if isinstance(conn_key, tuple) and conn_key[0] == "pending":
+            return self.pending_conns.get(conn_key[1])
+        return self.game.players.get(conn_key)
+
+    def _close_pending(self, fileno):
+        """Unregister, close, and remove an unauthenticated pending socket."""
+        pending = self.pending_conns.pop(fileno, None)
+        if pending and pending.sock:
+            try:
+                self.sel.unregister(pending.sock)
+            except KeyError:
+                pass
+            try:
+                pending.sock.close()
+            except OSError:
+                pass
+
+    def _queue_send(self, target, msg):
         """
-        Serialise msg and queue it in the player's outbound buffer.
+        Serialise msg and queue it in the target's outbound buffer.
         Registers EVENT_WRITE so the selector flushes it next iteration.
 
         Args:
-            player_id (str): Target player's canonical ID.
+            target (str | tuple): Canonical player_id or ('pending', fileno).
             msg (dict): Message envelope to send.
         """
-        p = self.game.players[player_id]
-        if not p.connected or p.sock is None:
+        conn_obj = self._get_conn_obj(target)
+        if conn_obj is None or conn_obj.sock is None:
             return
-        p.buf_out += frame_msg(msg)
+        if not isinstance(target, tuple) and not conn_obj.connected:
+            return
+
+        conn_obj.buf_out += frame_msg(msg)
         # Ensure we are watching for writability
         try:
-            key = self.sel.get_key(p.sock)
+            key = self.sel.get_key(conn_obj.sock)
             if not (key.events & selectors.EVENT_WRITE):
                 self.sel.modify(
-                    p.sock,
+                    conn_obj.sock,
                     selectors.EVENT_READ | selectors.EVENT_WRITE,
-                    data=player_id,
+                    data=target,
                 )
         except KeyError:
             pass  # Socket already unregistered
 
     def send_to(self, player_id, msg):
         """
-        Public interface: send a protocol message to one player.
+        Public interface: send a protocol message to one player or pending target.
 
         Args:
-            player_id (str): Target player ID.
+            player_id (str | tuple): Target player ID or pending key.
             msg (dict): Complete message envelope.
         """
         self._queue_send(player_id, msg)
@@ -514,79 +612,119 @@ class BlackjackServer:
         for p in self.game.connected_players():
             self._queue_send(p.player_id, msg)
 
-    def _flush_client(self, sock, player_id):
+    def _flush_client(self, sock, conn_key):
         """
         Flush as many bytes as possible from buf_out without blocking.
         If the buffer drains, deregister EVENT_WRITE.
 
         Args:
-            sock (socket): The player's socket.
-            player_id (str): The player whose buffer to flush.
+            sock (socket): The client socket.
+            conn_key (str | tuple): player_id or ('pending', fileno).
         """
-        p = self.game.players[player_id]
-        if not p.buf_out:
+        conn_obj = self._get_conn_obj(conn_key)
+        if conn_obj is None or not conn_obj.buf_out:
             return
         try:
-            sent = sock.send(p.buf_out)
-            p.buf_out = p.buf_out[sent:]
+            sent = sock.send(conn_obj.buf_out)
+            conn_obj.buf_out = conn_obj.buf_out[sent:]
+        except BlockingIOError:
+            return
         except (OSError, BrokenPipeError):
-            self._disconnect_player(player_id)
+            if isinstance(conn_key, tuple):
+                self._close_pending(conn_key[1])
+            else:
+                self._disconnect_player(conn_key)
             return
 
-        if not p.buf_out:
+        if not conn_obj.buf_out:
             # Nothing left to send — stop monitoring for writability
             try:
-                self.sel.modify(sock, selectors.EVENT_READ, data=player_id)
-            except KeyError:
+                current_key = self.sock_to_player.get(sock.fileno(), conn_key)
+                self.sel.modify(sock, selectors.EVENT_READ, data=current_key)
+            except (KeyError, ValueError):
                 pass
 
-    def _read_client(self, sock, player_id):
+    def _read_client(self, sock, conn_key):
         """
         Read available bytes from sock and process any complete lines.
         Partial lines are retained in buf_in for the next read.
 
         Args:
-            sock (socket): The player's socket.
-            player_id (str): The player who sent data.
+            sock (socket): The client socket.
+            conn_key (str | tuple): player_id or ('pending', fileno).
         """
-        p = self.game.players[player_id]
+        conn_obj = self._get_conn_obj(conn_key)
+        if conn_obj is None:
+            return
+
         try:
             data = sock.recv(4096)
+        except BlockingIOError:
+            return
         except (OSError, ConnectionResetError):
             data = b""
 
         if not data:
             # EOF / connection closed
-            self._disconnect_player(player_id)
+            if isinstance(conn_key, tuple):
+                self._close_pending(conn_key[1])
+            else:
+                self._disconnect_player(conn_key)
             return
 
-        p.buf_in += data.decode("utf-8", errors="replace")
+        conn_obj.buf_in += data.decode("utf-8", errors="replace")
 
-        # Process every complete newline-delimited JSON line
-        while "\n" in p.buf_in:
-            line, p.buf_in = p.buf_in.split("\n", 1)
+        # Process every complete newline-delimited JSON line.
+        # If CONNECT promotes a pending connection to a player_id, subsequent
+        # lines in the same read buffer dispatch under the promoted player_id.
+        while "\n" in conn_obj.buf_in:
+            line, conn_obj.buf_in = conn_obj.buf_in.split("\n", 1)
             line = line.strip()
-            if line:
-                self._dispatch_message(player_id, line)
+            if not line:
+                continue
+            active_key = conn_key
+            if isinstance(conn_key, tuple):
+                promoted = self.sock_to_player.get(conn_key[1])
+                if promoted:
+                    active_key = promoted
+                    conn_obj = self.game.players[promoted]
+            self._dispatch_message(active_key, line)
+            if isinstance(conn_key, tuple) and conn_key[1] in self.sock_to_player:
+                # Re-sync conn_obj if CONNECT just promoted this pending socket
+                promoted = self.sock_to_player[conn_key[1]]
+                if self.game.players[promoted].buf_in:
+                    conn_obj = self.game.players[promoted]
+                    conn_key = promoted
 
     # ------------------------------------------------------------------
     # Message Dispatch
     # ------------------------------------------------------------------
 
-    def _dispatch_message(self, player_id, raw):
+    def _dispatch_message(self, conn_key, raw):
         """
         Validate and route an incoming raw JSON string to the correct handler.
 
         Args:
-            player_id (str): The player who sent the message.
+            conn_key (str | tuple): The player_id or ('pending', fileno).
             raw (str): Raw JSON string (no trailing newline).
         """
         try:
             msg = validate_msg(raw)
         except ValueError as exc:
-            self._send_error(player_id, "MALFORMED_PACKET", str(exc))
+            self._send_error(conn_key, "MALFORMED_PACKET", str(exc))
             return
 
+        if isinstance(conn_key, tuple):
+            if msg["msg_type"] != "CONNECT":
+                self._send_error(
+                    conn_key, "NOT_CONNECTED",
+                    "Must send CONNECT before other messages."
+                )
+                return
+            self._handle_connect(conn_key, msg["payload"])
+            return
+
+        player_id = conn_key
         # For CONNECT messages the client does not yet know its assigned slot,
         # so it may send a placeholder player_id.  Override it with the
         # server-assigned slot ID before passing to the handler.
@@ -617,76 +755,200 @@ class BlackjackServer:
 
         handler(player_id, msg["payload"])
 
-    def _send_error(self, player_id, error_code, message):
+    def _send_error(self, target, error_code, message):
         """
-        Send an ERROR message to a specific player.
+        Send an ERROR message to a specific player or pending connection.
 
         Args:
-            player_id (str): Recipient player ID.
+            target (str | tuple): Recipient player ID or ('pending', fileno).
             error_code (str): Short machine-readable code.
             message (str): Human-readable description.
         """
         msg = build_msg("ERROR", {"error_code": error_code, "message": message})
-        self.send_to(player_id, msg)
+        self.send_to(target, msg)
 
     # ------------------------------------------------------------------
     # CONNECT Handler
     # ------------------------------------------------------------------
 
-    def _handle_connect(self, player_id, payload):
+    def _promote_pending_to_slot(self, fileno, player_id):
+        """
+        Move an accepted pending socket into the assigned PlayerSession slot
+        and update selector and fileno mappings.
+        """
+        pending = self.pending_conns.pop(fileno, None)
+        if pending is None:
+            return
+        p = self.game.players[player_id]
+        p.sock    = pending.sock
+        p.buf_in  = pending.buf_in
+        p.buf_out = pending.buf_out
+        self.sock_to_player[fileno] = player_id
+        try:
+            events = selectors.EVENT_READ | (selectors.EVENT_WRITE if p.buf_out else 0)
+            self.sel.modify(p.sock, events, data=player_id)
+        except KeyError:
+            pass
+
+    def _normalize_fsm_for_count(self):
+        """Synchronise FSM state with connected_count() after aborting/cleaning a round."""
+        count = self.game.connected_count()
+        if count == 0:
+            self.game.fsm_state = ServerFSM.DISCONNECTED
+        elif count == 1:
+            self.game.fsm_state = ServerFSM.WAITING_FOR_PLAYERS
+        else:
+            self.game.fsm_state = ServerFSM.BETTING
+
+    def _find_disconnected_match(self, player_name, preferred_pid=None):
+        """
+        Return the player_id of a TEMPORARILY_DISCONNECTED session matching player_name
+        while an active game is held, or None if no match exists.
+        """
+        if self.game.fsm_state not in ACTIVE_GAME_STATES:
+            return None
+        candidates = [preferred_pid] if preferred_pid in PLAYER_IDS else PLAYER_IDS
+        for pid in candidates:
+            p = self.game.players[pid]
+            if (
+                not p.connected
+                and p.connection_state == CONN_TEMPORARILY_DISCONNECTED
+                and p.name == player_name
+            ):
+                return pid
+        return None
+
+    def _handle_connect(self, conn_key, payload):
         """
         Handle a CONNECT message from a client.
 
-        Assigns the player their ID, records name/balance, and sends
-        LOBBY_WAIT.  Advances FSM when both players are connected.
+        Matches returning players by player_name to any TEMPORARILY_DISCONNECTED
+        session and broadcasts a STATE_UPDATE (STATE_RESUME) payload; otherwise
+        seats the client as a new player and sends LOBBY_WAIT.
 
         Args:
-            player_id (str): The player connecting.
+            conn_key (str | tuple): Canonical player_id or ('pending', fileno).
             payload (dict): Must contain 'player_name' and 'balance'.
         """
-        # Validate payload fields
         if "player_name" not in payload or "balance" not in payload:
             self._send_error(
-                player_id, "INVALID_PAYLOAD",
+                conn_key, "INVALID_PAYLOAD",
                 "CONNECT requires 'player_name' and 'balance'."
             )
             return
 
+        player_name = payload["player_name"]
+        if not isinstance(player_name, str) or not player_name.strip():
+            self._send_error(
+                conn_key, "INVALID_PAYLOAD",
+                "CONNECT requires a non-empty 'player_name'."
+            )
+            return
+        player_name = player_name.strip()
+
         balance = payload["balance"]
         if not isinstance(balance, (int, float)) or balance <= 0:
             self._send_error(
-                player_id, "INVALID_BALANCE",
+                conn_key, "INVALID_BALANCE",
                 "Balance must be a positive number."
             )
             return
 
-        p = self.game.players[player_id]
+        is_pending = isinstance(conn_key, tuple)
+        preferred_pid = None if is_pending else conn_key
 
         # --- Reconnect path ---
-        # If a player with this name reconnects after a disconnect,
-        # re-associate their session and restore state.
-        if not p.connected:
-            # Check if game is in progress and this slot was previously filled
-            already_had_game = (
-                self.game.fsm_state in (
-                    ServerFSM.PLAYER_TURN, ServerFSM.BETTING,
-                    ServerFSM.ALL_PLAYERS_DONE, ServerFSM.DEALER_TURN,
-                )
-                and p.name == payload["player_name"]
-                and p.balance > 0
-            )
-            if already_had_game:
-                p.connected = True
-                print(f"[SERVER] {player_id} reconnected as {p.name}")
-                # Restore state to both players
-                state_msg = build_msg("STATE_UPDATE", self._build_state_payload())
-                self.broadcast(state_msg)
-                return
+        matched_pid = self._find_disconnected_match(player_name, preferred_pid=preferred_pid)
+        if matched_pid is not None:
+            if is_pending:
+                self._promote_pending_to_slot(conn_key[1], matched_pid)
+            p = self.game.players[matched_pid]
+            p.connected        = True
+            p.connection_state = CONN_CONNECTED
+            p.disconnected_at  = None
 
-        # --- Fresh connect path ---
-        p.name    = payload["player_name"]
-        p.balance = int(balance)
-        p.connected = True
+            still_paused = self.game.paused_for_disconnect()
+            resume_payload = self._build_state_payload(
+                last_action=None,
+                reveal_hole=(self.game.fsm_state == ServerFSM.DEALER_TURN),
+            )
+            resume_payload["event"]              = "STATE_RESUME"
+            resume_payload["assigned_id"]        = matched_pid
+            resume_payload["phase"]              = self.game.fsm_state.name
+            resume_payload["paused"]             = still_paused
+            resume_payload["reconnected_player"] = {
+                "player_id": matched_pid,
+                "name":      p.name,
+            }
+            resume_payload["status_message"] = (
+                f"{p.name} ({matched_pid}) reconnected. Waiting for other player..."
+                if still_paused
+                else f"{p.name} ({matched_pid}) reconnected! Resuming game..."
+            )
+
+            print(
+                f"[SERVER] {matched_pid} ({p.name}) reconnected. "
+                f"FSM: {self.game.fsm_state.name}, paused={still_paused}"
+            )
+            self.broadcast(build_msg("STATE_UPDATE", resume_payload))
+
+            if (
+                not still_paused
+                and self.game.fsm_state == ServerFSM.BETTING
+                and self.game.connected_count() == 2
+                and all(self.game.players[pid].ready for pid in PLAYER_IDS)
+            ):
+                self._start_round()
+            return
+
+        # --- Fresh connect path (new player or non-matching name) ---
+        if is_pending:
+            fileno = conn_key[1]
+            # Prefer a completely free slot; otherwise take over a disconnected slot
+            assigned = next(
+                (
+                    pid for pid in PLAYER_IDS
+                    if not self.game.players[pid].connected
+                    and self.game.players[pid].connection_state == CONN_DISCONNECTED
+                ),
+                None,
+            )
+            if assigned is None:
+                assigned = next(
+                    (pid for pid in PLAYER_IDS if not self.game.players[pid].connected),
+                    None,
+                )
+            if assigned is None:
+                self._send_error(
+                    conn_key, "TABLE_FULL",
+                    "The table is full (2 players maximum)."
+                )
+                return
+            player_id = assigned
+        else:
+            player_id = conn_key
+
+        p = self.game.players[player_id]
+
+        # If a new player replaces a temporarily disconnected mid-game player,
+        # abort the interrupted round and reset disconnected sessions BEFORE
+        # binding the incoming socket to this slot.
+        if p.connection_state == CONN_TEMPORARILY_DISCONNECTED:
+            if self.game.fsm_state in ACTIVE_GAME_STATES:
+                self.game.abort_active_round()
+            for other_p in self.game.temporarily_disconnected_players():
+                other_p.reset_session()
+            self._normalize_fsm_for_count()
+
+        if is_pending:
+            self._promote_pending_to_slot(conn_key[1], player_id)
+
+        p.name             = player_name
+        p.balance          = int(balance)
+        p.connected        = True
+        p.connection_state = CONN_CONNECTED
+        p.disconnected_at  = None
+        p.reset_round()
 
         count = self.game.connected_count()
 
@@ -705,17 +967,20 @@ class BlackjackServer:
             "current_players":  count,
             "required_players": 2,
             "assigned_id":      player_id,
+            "balance":          p.balance,
         })
         self.send_to(player_id, lobby_msg)
 
         # If second player just joined, also notify player 1
         if count == 2:
             other_id = "gambler_1" if player_id == "gambler_2" else "gambler_2"
+            other    = self.game.players[other_id]
             notify_msg = build_msg("LOBBY_WAIT", {
                 "message":          "Both players connected. Place your bets!",
                 "current_players":  2,
                 "required_players": 2,
                 "assigned_id":      other_id,
+                "balance":          other.balance,
             })
             self.send_to(other_id, notify_msg)
 
@@ -869,6 +1134,13 @@ class BlackjackServer:
             self._send_error(
                 player_id, "WRONG_STATE",
                 "No moves accepted outside of PLAYER_TURN state."
+            )
+            return
+
+        if self.game.paused_for_disconnect():
+            self._send_error(
+                player_id, "GAME_PAUSED",
+                "Game is paused while waiting for the disconnected player to reconnect."
             )
             return
 
@@ -1311,25 +1583,34 @@ class BlackjackServer:
         reason  = payload.get("reason", "USER_QUIT")
         message = payload.get("message", "Player left the table.")
         print(f"[SERVER] {player_id} disconnected: {reason} — {message}")
-        self._disconnect_player(player_id)
+        self._disconnect_player(player_id, intentional=(reason == "USER_QUIT"))
 
-    def _disconnect_player(self, player_id):
+    def _disconnect_player(self, player_id, intentional=False):
         """
-        Mark a player as disconnected, unregister their socket, and
-        notify the other player.
+        Unregister and close a player's socket.
 
-        The player's session data (name, balance, hand) is retained so
-        they can reconnect mid-game.
+        On an unexpected socket drop (ConnectionResetError, BrokenPipeError, EOF)
+        during an active game, marks the player TEMPORARILY_DISCONNECTED and
+        preserves all game state for the reconnect grace period while notifying
+        the remaining connected client via STATE_UPDATE.
 
         Args:
             player_id (str): The player who disconnected.
+            intentional (bool): True for an explicit USER_QUIT DISCONNECT packet.
         """
         p = self.game.players[player_id]
         if not p.connected:
             return  # Already disconnected; nothing to do
 
         p.connected = False
+        p.buf_in    = ""
+        p.buf_out   = b""
         if p.sock:
+            try:
+                fileno = p.sock.fileno()
+                self.sock_to_player.pop(fileno, None)
+            except (OSError, ValueError):
+                pass
             try:
                 self.sel.unregister(p.sock)
             except KeyError:
@@ -1342,19 +1623,54 @@ class BlackjackServer:
 
         print(f"[SERVER] {player_id} socket closed and unregistered.")
 
-        # Notify the other player
         other_id = "gambler_1" if player_id == "gambler_2" else "gambler_2"
         other    = self.game.players[other_id]
+
+        # Preserve full game state on unexpected socket drop during an active game
+        if not intentional and self.game.fsm_state in ACTIVE_GAME_STATES:
+            p.connection_state = CONN_TEMPORARILY_DISCONNECTED
+            p.disconnected_at  = time.monotonic()
+
+            if other.connected:
+                pause_payload = self._build_state_payload(
+                    last_action=None,
+                    reveal_hole=(self.game.fsm_state == ServerFSM.DEALER_TURN),
+                )
+                pause_payload["paused"] = True
+                pause_payload["phase"]  = self.game.fsm_state.name
+                pause_payload["disconnected_player"] = {
+                    "player_id":     player_id,
+                    "name":          p.name,
+                    "grace_seconds": self.reconnect_grace,
+                }
+                pause_payload["status_message"] = (
+                    f"{p.name} ({player_id}) disconnected. "
+                    f"Waiting up to {self.reconnect_grace}s for reconnect..."
+                )
+                self.send_to(other_id, build_msg("STATE_UPDATE", pause_payload))
+
+            print(
+                f"[SERVER] {player_id} ({p.name}) marked TEMPORARILY_DISCONNECTED. "
+                f"Holding state {self.game.fsm_state.name} for {self.reconnect_grace}s."
+            )
+            return
+
+        # Permanent disconnect (waiting lobby or explicit USER_QUIT)
+        if self.game.fsm_state in ACTIVE_GAME_STATES:
+            self.game.abort_active_round()
+        p.reset_session()
+
         if other.connected:
             notify_msg = build_msg("LOBBY_WAIT", {
-                "message":          f"{player_id} disconnected. Waiting for reconnection...",
+                "message":          f"{player_id} left the table. Waiting for a player...",
                 "current_players":  1,
                 "required_players": 2,
                 "assigned_id":      other_id,
+                "balance":          other.balance,
             })
             self.send_to(other_id, notify_msg)
 
-        # Transition FSM
+        # Transition FSM cleanly
         try:
             self.game.transition("disconnect")  # -> CLEANUP
         except ValueError:
@@ -1365,12 +1681,55 @@ class BlackjackServer:
             try:
                 self.game.transition("one_remains")  # -> WAITING_FOR_PLAYERS
             except ValueError:
-                pass
+                self._normalize_fsm_for_count()
         elif count == 0:
             try:
                 self.game.transition("none_remain")  # -> DISCONNECTED
             except ValueError:
-                pass
+                self._normalize_fsm_for_count()
+
+    def _check_grace_timeouts(self, now=None):
+        """
+        Expire any TEMPORARILY_DISCONNECTED sessions whose grace period has elapsed.
+
+        Aborts the interrupted round (refunding any remaining connected player's
+        active-round bet), resets timed-out sessions, transitions the FSM, and
+        notifies any remaining connected player via LOBBY_WAIT.
+        """
+        now = time.monotonic() if now is None else now
+        expired = [
+            p for p in self.game.temporarily_disconnected_players()
+            if p.disconnected_at is not None
+            and (now - p.disconnected_at) >= self.reconnect_grace
+        ]
+        if not expired:
+            return
+
+        expired_names = ", ".join(f"{p.name} ({p.player_id})" for p in expired)
+        if self.game.fsm_state in ACTIVE_GAME_STATES:
+            self.game.abort_active_round()
+
+        for p in expired:
+            p.reset_session()
+
+        self._normalize_fsm_for_count()
+        print(
+            f"[SERVER] Reconnect grace period expired for {expired_names}. "
+            f"FSM: {self.game.fsm_state.name}"
+        )
+
+        for other in self.game.connected_players():
+            notify_msg = build_msg("LOBBY_WAIT", {
+                "message":          (
+                    f"{expired_names} did not reconnect within "
+                    f"{self.reconnect_grace}s. Waiting for a new player..."
+                ),
+                "current_players":  1,
+                "required_players": 2,
+                "assigned_id":      other.player_id,
+                "balance":          other.balance,
+            })
+            self.send_to(other.player_id, notify_msg)
 
     # ------------------------------------------------------------------
     # State Broadcast Helpers
@@ -1390,7 +1749,7 @@ class BlackjackServer:
         players_state = []
         for pid in PLAYER_IDS:
             p = self.game.players[pid]
-            if p.connected:
+            if p.connected or p.connection_state == CONN_TEMPORARILY_DISCONNECTED:
                 players_state.append(p.to_state_dict())
 
         return {
@@ -1417,10 +1776,11 @@ class BlackjackServer:
 
     def _accept_connection(self, server_sock):
         """
-        Accept a new incoming TCP connection and register it with the selector.
+        Accept a new incoming TCP connection and stage it as a pending socket
+        until its CONNECT message identifies whether it is a returning player
+        (matching player_name) or a new player.
 
-        Assigns the new socket to the first available player slot
-        (gambler_1, then gambler_2).  Rejects a third client with an error.
+        Rejects connections when both seats are actively connected.
 
         Args:
             server_sock (socket): The listening server socket.
@@ -1428,48 +1788,62 @@ class BlackjackServer:
         conn, addr = server_sock.accept()
         conn.setblocking(False)
 
-        # Find an open slot
-        assigned = None
-        for pid in PLAYER_IDS:
-            if not self.game.players[pid].connected:
-                assigned = pid
-                break
-
-        if assigned is None:
+        if self.game.connected_count() >= len(PLAYER_IDS):
             # Table is full
             err = build_msg("ERROR", {
                 "error_code": "TABLE_FULL",
                 "message":    "The table is full (2 players maximum).",
             })
-            conn.sendall(frame_msg(err))
+            try:
+                conn.sendall(frame_msg(err))
+            except OSError:
+                pass
             conn.close()
             print(f"[SERVER] Rejected connection from {addr}: table full.")
             return
 
-        self.game.players[assigned].sock = conn
+        fileno = conn.fileno()
+        self.pending_conns[fileno] = SimpleNamespace(
+            sock=conn,
+            buf_in="",
+            buf_out=b"",
+        )
         self.sel.register(
             conn,
             selectors.EVENT_READ,
-            data=assigned,
+            data=("pending", fileno),
         )
-        self.sock_to_player[conn.fileno()] = assigned
-        print(f"[SERVER] New connection from {addr} assigned to {assigned}.")
+        print(f"[SERVER] New connection from {addr} staged as pending ({fileno}).")
 
     # ------------------------------------------------------------------
     # Main Event Loop
     # ------------------------------------------------------------------
+
+    def _next_select_timeout(self):
+        """Return selector timeout in seconds so grace timers fire promptly."""
+        disconnected = self.game.temporarily_disconnected_players()
+        if not disconnected:
+            return None
+        now = time.monotonic()
+        remaining = [
+            max(0.05, self.reconnect_grace - (now - p.disconnected_at))
+            for p in disconnected
+            if p.disconnected_at is not None
+        ]
+        return min(remaining) if remaining else 1.0
 
     def run(self):
         """
         Start the server and enter the selectors event loop.
 
         Binds to 0.0.0.0:<port>, registers the listening socket,
-        then loops forever dispatching readable/writable events.
+        then loops forever dispatching readable/writable events and
+        checking reconnect grace-period timeouts.
         """
         server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_sock.bind(("0.0.0.0", self.port))
-        server_sock.listen(2)
+        server_sock.listen(4)
         server_sock.setblocking(False)
 
         self.sel.register(server_sock, selectors.EVENT_READ, data="server")
@@ -1477,17 +1851,19 @@ class BlackjackServer:
 
         try:
             while True:
-                events = self.sel.select(timeout=None)
+                timeout = self._next_select_timeout()
+                events = self.sel.select(timeout=timeout)
                 for key, mask in events:
                     if key.data == "server":
                         self._accept_connection(key.fileobj)
                     else:
-                        player_id = key.data
-                        sock      = key.fileobj
+                        conn_key = key.data
+                        sock     = key.fileobj
                         if mask & selectors.EVENT_READ:
-                            self._read_client(sock, player_id)
+                            self._read_client(sock, conn_key)
                         if mask & selectors.EVENT_WRITE:
-                            self._flush_client(sock, player_id)
+                            self._flush_client(sock, conn_key)
+                self._check_grace_timeouts()
         except KeyboardInterrupt:
             print("\n[SERVER] Shutting down.")
         finally:

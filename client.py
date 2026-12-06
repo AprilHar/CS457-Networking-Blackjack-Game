@@ -423,7 +423,10 @@ def render_board(payload, my_id):
         # Use the player's chosen name when the server provides it;
         # fall back to player_id if the name field is absent.
         display_name = player.get("name", pid)
+        conn_state   = player.get("connection_state", "CONNECTED")
         label        = f"{display_name} (You)" if is_me else display_name
+        if conn_state == "TEMPORARILY_DISCONNECTED":
+            label = f"{label} [DISCONNECTED]"
 
         hands = player.get("hands", [])
         if not hands:
@@ -455,7 +458,11 @@ def render_board(payload, my_id):
             ))
 
         # Turn status banner (single-column characters to prevent right border misalignment)
-        if current_turn == pid == my_id:
+        if conn_state == "TEMPORARILY_DISCONNECTED":
+            banner = f"{display_name} disconnected — waiting for reconnect..."
+        elif payload.get("paused"):
+            banner = "Game Paused — Waiting for reconnect..."
+        elif current_turn == pid == my_id:
             banner = "► YOUR TURN"
         elif current_turn == pid:
             banner = f"Waiting on {display_name}..."
@@ -467,6 +474,9 @@ def render_board(payload, my_id):
         print(_box_line(f"{banner:^{BOARD_WIDTH - 2}}"))
 
     print(f"╚{'═' * BOARD_WIDTH}╝")
+    status_msg = payload.get("status_message")
+    if status_msg:
+        print(f"  ℹ  {status_msg}")
     print()
 
 
@@ -579,6 +589,8 @@ def handle_lobby_wait(msg, state, sock):
     assigned = payload.get("assigned_id")
     if assigned:
         state.player_id = assigned
+    if "balance" in payload:
+        state.balance = payload["balance"]
 
     state.phase = ClientState.LOBBY_WAIT
     render_lobby(payload, state.player_id)
@@ -622,6 +634,9 @@ def handle_state_update(msg, state, sock):
     """
     Process a STATE_UPDATE: re-render the board and update local phase.
 
+    Supports both normal turn updates and pause/STATE_RESUME payloads
+    when a player disconnects or reconnects mid-game.
+
     Args:
         msg (dict): Full message envelope.
         state (ClientState): Mutable client state object.
@@ -631,10 +646,18 @@ def handle_state_update(msg, state, sock):
     current_turn = payload.get("current_turn")
     state.last_state = payload
 
+    assigned = payload.get("assigned_id")
+    if assigned and state.player_id is None:
+        state.player_id = assigned
+
     # Update our balance from the state and cache player names
+    my_ready = False
     for p in payload.get("players", []):
+        if state.player_id is None and state.name and p.get("name") == state.name:
+            state.player_id = p.get("player_id")
         if p.get("player_id") == state.player_id:
             state.balance = p.get("balance", state.balance)
+            my_ready      = bool(p.get("ready", False))
         pid  = p.get("player_id")
         name = p.get("name")
         if pid and name:
@@ -642,7 +665,11 @@ def handle_state_update(msg, state, sock):
                 state.player_names = {}
             state.player_names[pid] = name
 
-    if current_turn is None:
+    if payload.get("paused"):
+        state.phase = ClientState.WAITING
+    elif payload.get("phase") == "BETTING":
+        state.phase = ClientState.WAITING if my_ready else ClientState.BETTING
+    elif current_turn is None:
         state.phase = ClientState.DEALER_TURN
     elif current_turn == state.player_id:
         state.phase = ClientState.MY_TURN
@@ -650,6 +677,22 @@ def handle_state_update(msg, state, sock):
         state.phase = ClientState.WAITING
 
     render_board(payload, state.player_id)
+
+
+def handle_reconnect_resume(msg, state, sock):
+    """
+    Process a STATE_UPDATE (STATE_RESUME) received during the initial
+    CONNECT handshake or when resuming into BETTING / PLAYER_TURN.
+
+    Args:
+        msg (dict): Full message envelope.
+        state (ClientState): Mutable client state object.
+        sock (socket.socket): Active TCP socket.
+    """
+    handle_state_update(msg, state, sock)
+    payload = msg.get("payload", {})
+    if state.phase == ClientState.BETTING and not payload.get("paused"):
+        prompt_initial_bet(sock, state)
 
 
 def handle_game_over(msg, state, sock):
@@ -1075,6 +1118,8 @@ def main():
             # Store our ID on the first LOBBY_WAIT that tells us our seat
             if assigned and state.player_id is None:
                 state.player_id = assigned
+            if "balance" in payload:
+                state.balance = payload["balance"]
 
             current  = payload.get("current_players", 1)
             required = payload.get("required_players", 2)
@@ -1085,6 +1130,12 @@ def main():
                 prompt_initial_bet(sock, state)
                 break
             # else: still waiting for the other player; keep looping
+
+        elif msg_type == "STATE_UPDATE":
+            # Returning player reconnected mid-game and received STATE_RESUME
+            handle_reconnect_resume(msg, state, sock)
+            _maybe_take_turn(sock, state, buf)
+            break
 
         elif msg_type == "ERROR":
             handle_error(msg, state)
@@ -1147,7 +1198,7 @@ def _main_loop_with_buf(sock, state, buf):
             _maybe_take_turn(sock, state, buf)
 
         elif msg_type == "STATE_UPDATE":
-            handle_state_update(msg, state, sock)
+            handle_reconnect_resume(msg, state, sock)
             _maybe_take_turn(sock, state, buf)
 
         elif msg_type == "GAME_OVER":

@@ -906,6 +906,275 @@ class TestBlackjackServerIntegration(unittest.TestCase):
         self.assertEqual(p1.balance, 537)
 
 
+class TestServerDisconnectAndReconnect(unittest.TestCase):
+    """Integration tests for state preservation, grace timer, and name-based reconnection."""
+
+    def _setup_active_round(self, grace=60):
+        srv = server.BlackjackServer(0, reconnect_grace=grace)
+        srv.game.fsm_state = server.ServerFSM.PLAYER_TURN
+        srv.game.current_turn = "gambler_1"
+        srv.game.turn_index = 0
+        srv.game.dealer_hole = {"rank": "9", "suit": "CLUBS"}
+        srv.game.dealer_up   = {"rank": "10", "suit": "HEARTS"}
+        srv.game.dealer_hand = [srv.game.dealer_hole, srv.game.dealer_up]
+        srv.game.deck = [{"rank": "4", "suit": "SPADES"}, {"rank": "5", "suit": "DIAMONDS"}]
+
+        for pid, name, cards in [
+            ("gambler_1", "Alice", [{"rank": "A", "suit": "SPADES"}, {"rank": "6", "suit": "CLUBS"}]),
+            ("gambler_2", "Bob",   [{"rank": "8", "suit": "DIAMONDS"}, {"rank": "7", "suit": "HEARTS"}]),
+        ]:
+            p = srv.game.players[pid]
+            p.name = name
+            p.balance = 475
+            p.bet = 25
+            p.ready = True
+            p.connected = True
+            p.connection_state = server.CONN_CONNECTED
+            p.make_hand(cards, 25)
+            mock_sock = MagicMock()
+            mock_sock.fileno.return_value = 100 if pid == "gambler_1" else 101
+            p.sock = mock_sock
+            srv.sock_to_player[mock_sock.fileno()] = pid
+
+        return srv
+
+    def _drain_pending_writes(self, srv):
+        """Flush buffered outbound messages using mock/real sockets."""
+        sent = {}
+        for pid in server.PLAYER_IDS:
+            p = srv.game.players[pid]
+            if p.buf_out:
+                sent[pid] = [
+                    json.loads(line)
+                    for line in p.buf_out.decode("utf-8").splitlines()
+                    if line.strip()
+                ]
+                p.buf_out = b""
+        return sent
+
+    def test_connection_reset_marks_temporarily_disconnected_and_holds_state(self):
+        srv = self._setup_active_round()
+        p1 = srv.game.players["gambler_1"]
+        p1.sock.recv.side_effect = ConnectionResetError("peer reset")
+
+        srv._read_client(p1.sock, "gambler_1")
+
+        self.assertFalse(p1.connected)
+        self.assertEqual(p1.connection_state, server.CONN_TEMPORARILY_DISCONNECTED)
+        self.assertIsNotNone(p1.disconnected_at)
+        # Full game state preserved
+        self.assertEqual(srv.game.fsm_state, server.ServerFSM.PLAYER_TURN)
+        self.assertEqual(srv.game.current_turn, "gambler_1")
+        self.assertEqual(p1.balance, 475)
+        self.assertEqual(len(p1.hands), 1)
+        self.assertEqual(p1.hands[0]["score"], 17)
+
+        # Remaining player (Bob) receives STATE_UPDATE pause notification
+        sent = self._drain_pending_writes(srv)
+        self.assertIn("gambler_2", sent)
+        msg = sent["gambler_2"][0]
+        self.assertEqual(msg["msg_type"], "STATE_UPDATE")
+        self.assertTrue(msg["payload"]["paused"])
+        self.assertIn("Alice", msg["payload"]["status_message"])
+
+    def test_broken_pipe_on_flush_marks_temporarily_disconnected(self):
+        srv = self._setup_active_round()
+        p1 = srv.game.players["gambler_1"]
+        p1.buf_out = b'{"msg_type":"STATE_UPDATE"}\n'
+        p1.sock.send.side_effect = BrokenPipeError("broken pipe")
+
+        srv._flush_client(p1.sock, "gambler_1")
+
+        self.assertFalse(p1.connected)
+        self.assertEqual(p1.connection_state, server.CONN_TEMPORARILY_DISCONNECTED)
+        self.assertEqual(srv.game.fsm_state, server.ServerFSM.PLAYER_TURN)
+
+    def test_moves_rejected_while_paused_for_disconnect(self):
+        srv = self._setup_active_round()
+        srv.game.current_turn = "gambler_2"
+        p1 = srv.game.players["gambler_1"]
+        p1.sock.recv.side_effect = ConnectionResetError("reset")
+        srv._read_client(p1.sock, "gambler_1")
+        self._drain_pending_writes(srv)
+
+        srv._handle_move("gambler_2", {"action": "HIT", "hand_index": 0})
+        sent = self._drain_pending_writes(srv)
+        self.assertEqual(sent["gambler_2"][0]["msg_type"], "ERROR")
+        self.assertEqual(sent["gambler_2"][0]["payload"]["error_code"], "GAME_PAUSED")
+
+    def test_reconnect_matching_name_restores_session_and_resumes_game(self):
+        srv = self._setup_active_round()
+        # Drop Alice (gambler_1)
+        p1 = srv.game.players["gambler_1"]
+        p1.sock.recv.side_effect = ConnectionResetError("reset")
+        srv._read_client(p1.sock, "gambler_1")
+        self._drain_pending_writes(srv)
+
+        # Stage a real socket pair for Alice's reconnect
+        server_end, client_end = socket.socketpair()
+        try:
+            server_end.setblocking(False)
+            fileno = server_end.fileno()
+            srv.pending_conns[fileno] = server.SimpleNamespace(
+                sock=server_end, buf_in="", buf_out=b""
+            )
+            srv.sel.register(server_end, server.selectors.EVENT_READ, data=("pending", fileno))
+
+            # Alice reconnects with matching player_name (and a different balance input)
+            connect_pkt = json.dumps({
+                "msg_type": "CONNECT",
+                "player_id": "unknown",
+                "timestamp": int(time.time()),
+                "payload": {"player_name": "Alice", "balance": 999},
+            }) + "\n"
+            client_end.sendall(connect_pkt.encode("utf-8"))
+            srv._read_client(server_end, ("pending", fileno))
+
+            self.assertTrue(p1.connected)
+            self.assertEqual(p1.connection_state, server.CONN_CONNECTED)
+            self.assertIsNone(p1.disconnected_at)
+            # Preserved session balance (475, NOT overwritten by 999)
+            self.assertEqual(p1.balance, 475)
+            self.assertEqual(srv.sock_to_player[fileno], "gambler_1")
+
+            sent = self._drain_pending_writes(srv)
+            for pid in ("gambler_1", "gambler_2"):
+                self.assertIn(pid, sent)
+                resume_msg = sent[pid][0]
+                self.assertEqual(resume_msg["msg_type"], "STATE_UPDATE")
+                self.assertEqual(resume_msg["payload"]["event"], "STATE_RESUME")
+                self.assertFalse(resume_msg["payload"]["paused"])
+                self.assertEqual(resume_msg["payload"]["assigned_id"], "gambler_1")
+                self.assertEqual(resume_msg["payload"]["current_turn"], "gambler_1")
+                self.assertEqual(len(resume_msg["payload"]["players"]), 2)
+
+            # Game resumes seamlessly: Alice can HIT immediately
+            srv._handle_move("gambler_1", {"action": "HIT", "hand_index": 0})
+            self.assertEqual(len(p1.hands[0]["cards"]), 3)
+        finally:
+            try:
+                srv.sel.unregister(server_end)
+            except Exception:
+                pass
+            server_end.close()
+            client_end.close()
+            srv.sel.close()
+
+    def test_both_disconnect_and_gambler_2_reconnects_first(self):
+        srv = self._setup_active_round()
+        for pid in ("gambler_1", "gambler_2"):
+            p = srv.game.players[pid]
+            p.sock.recv.side_effect = ConnectionResetError("drop")
+            srv._read_client(p.sock, pid)
+
+        s_bob, c_bob = socket.socketpair()
+        s_alice, c_alice = socket.socketpair()
+        try:
+            for s in (s_bob, s_alice):
+                s.setblocking(False)
+                fn = s.fileno()
+                srv.pending_conns[fn] = server.SimpleNamespace(sock=s, buf_in="", buf_out=b"")
+                srv.sel.register(s, server.selectors.EVENT_READ, data=("pending", fn))
+
+            # Bob reconnects BEFORE Alice
+            c_bob.sendall((json.dumps({
+                "msg_type": "CONNECT", "player_id": "unknown", "timestamp": 1,
+                "payload": {"player_name": "Bob", "balance": 500},
+            }) + "\n").encode("utf-8"))
+            srv._read_client(s_bob, ("pending", s_bob.fileno()))
+
+            self.assertTrue(srv.game.players["gambler_2"].connected)
+            self.assertFalse(srv.game.players["gambler_1"].connected)
+            self.assertEqual(
+                srv.game.players["gambler_1"].connection_state,
+                server.CONN_TEMPORARILY_DISCONNECTED,
+            )
+            sent_mid = self._drain_pending_writes(srv)
+            self.assertTrue(sent_mid["gambler_2"][0]["payload"]["paused"])
+
+            # Now Alice reconnects -> unpauses and resumes
+            c_alice.sendall((json.dumps({
+                "msg_type": "CONNECT", "player_id": "unknown", "timestamp": 2,
+                "payload": {"player_name": "Alice", "balance": 500},
+            }) + "\n").encode("utf-8"))
+            srv._read_client(s_alice, ("pending", s_alice.fileno()))
+
+            self.assertTrue(srv.game.players["gambler_1"].connected)
+            self.assertFalse(srv.game.paused_for_disconnect())
+            sent_final = self._drain_pending_writes(srv)
+            self.assertFalse(sent_final["gambler_1"][0]["payload"]["paused"])
+            self.assertFalse(sent_final["gambler_2"][0]["payload"]["paused"])
+        finally:
+            for s in (s_bob, c_bob, s_alice, c_alice):
+                try:
+                    srv.sel.unregister(s)
+                except Exception:
+                    pass
+                s.close()
+            srv.sel.close()
+
+    def test_different_player_name_adds_new_player_and_resets_round(self):
+        srv = self._setup_active_round()
+        p1 = srv.game.players["gambler_1"]
+        p1.sock.recv.side_effect = ConnectionResetError("drop")
+        srv._read_client(p1.sock, "gambler_1")
+        self._drain_pending_writes(srv)
+
+        s_charlie, c_charlie = socket.socketpair()
+        try:
+            s_charlie.setblocking(False)
+            fn = s_charlie.fileno()
+            srv.pending_conns[fn] = server.SimpleNamespace(sock=s_charlie, buf_in="", buf_out=b"")
+            srv.sel.register(s_charlie, server.selectors.EVENT_READ, data=("pending", fn))
+
+            c_charlie.sendall((json.dumps({
+                "msg_type": "CONNECT", "player_id": "unknown", "timestamp": 1,
+                "payload": {"player_name": "Charlie", "balance": 300},
+            }) + "\n").encode("utf-8"))
+            srv._read_client(s_charlie, ("pending", fn))
+
+            # Seated as new player Charlie in gambler_1; Bob's bet refunded
+            self.assertEqual(p1.name, "Charlie")
+            self.assertEqual(p1.balance, 300)
+            self.assertEqual(p1.hands, [])
+            self.assertEqual(srv.game.players["gambler_2"].balance, 500)
+            self.assertEqual(srv.game.fsm_state, server.ServerFSM.BETTING)
+
+            sent = self._drain_pending_writes(srv)
+            self.assertEqual(sent["gambler_1"][0]["msg_type"], "LOBBY_WAIT")
+            self.assertEqual(sent["gambler_2"][0]["msg_type"], "LOBBY_WAIT")
+        finally:
+            try:
+                srv.sel.unregister(s_charlie)
+            except Exception:
+                pass
+            s_charlie.close()
+            c_charlie.close()
+            srv.sel.close()
+
+    def test_grace_timeout_evicts_player_and_refunds_remaining_player(self):
+        srv = self._setup_active_round(grace=10)
+        p1 = srv.game.players["gambler_1"]
+        p2 = srv.game.players["gambler_2"]
+        p1.sock.recv.side_effect = ConnectionResetError("drop")
+        srv._read_client(p1.sock, "gambler_1")
+        self._drain_pending_writes(srv)
+
+        # Simulate elapsed time past the 10s grace period
+        srv._check_grace_timeouts(now=p1.disconnected_at + 11)
+
+        self.assertEqual(p1.connection_state, server.CONN_DISCONNECTED)
+        self.assertEqual(p1.hands, [])
+        self.assertEqual(p2.balance, 500)  # 475 + 25 refunded
+        self.assertEqual(p2.hands, [])
+        self.assertEqual(srv.game.fsm_state, server.ServerFSM.WAITING_FOR_PLAYERS)
+
+        sent = self._drain_pending_writes(srv)
+        self.assertEqual(sent["gambler_2"][0]["msg_type"], "LOBBY_WAIT")
+        self.assertEqual(sent["gambler_2"][0]["payload"]["current_players"], 1)
+        self.assertEqual(sent["gambler_2"][0]["payload"]["balance"], 500)
+
+
 # ===========================================================================
 # CLIENT-SIDE TESTS
 # ===========================================================================
@@ -1605,6 +1874,104 @@ class TestClientHandleError(unittest.TestCase):
             client.handle_error(msg, state)
             output = mock_err.getvalue()
         self.assertIn("NOT_YOUR_TURN", output)
+
+
+class TestClientReconnectHandling(unittest.TestCase):
+    """Unit tests for client pause, STATE_RESUME, and disconnected rendering."""
+
+    def test_paused_state_update_sets_waiting_phase(self):
+        state = client.ClientState()
+        state.player_id = "gambler_1"
+        msg = {
+            "msg_type": "STATE_UPDATE",
+            "player_id": "dealer",
+            "timestamp": 1,
+            "payload": {
+                "paused": True,
+                "status_message": "Bob disconnected. Waiting for reconnect...",
+                "dealer": {"up_card": {"rank": "10", "suit": "HEARTS"}, "score": 10, "cards": []},
+                "players": [
+                    {"player_id": "gambler_1", "name": "Alice", "balance": 475,
+                     "connection_state": "CONNECTED",
+                     "hands": [{"cards": [{"rank": "A", "suit": "S"}, {"rank": "5", "suit": "C"}],
+                                "score": 16, "bet": 25, "status": "ACTIVE"}]},
+                    {"player_id": "gambler_2", "name": "Bob", "balance": 450,
+                     "connection_state": "TEMPORARILY_DISCONNECTED",
+                     "hands": [{"cards": [{"rank": "8", "suit": "D"}, {"rank": "7", "suit": "H"}],
+                                "score": 15, "bet": 50, "status": "ACTIVE"}]},
+                ],
+                "current_turn": "gambler_1",
+            },
+        }
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+            client.handle_state_update(msg, state, MagicMock())
+            out = mock_out.getvalue()
+        self.assertEqual(state.phase, client.ClientState.WAITING)
+        self.assertIn("[DISCONNECTED]", out)
+        self.assertIn("Waiting for reconnect", out)
+
+    def test_handle_reconnect_resume_mid_round_restores_id_balance_and_turn(self):
+        state = client.ClientState()
+        state.name = "Alice"
+        state.balance = 999  # User entered arbitrary balance when re-running client.py
+        msg = {
+            "msg_type": "STATE_UPDATE",
+            "player_id": "dealer",
+            "timestamp": 2,
+            "payload": {
+                "event": "STATE_RESUME",
+                "assigned_id": "gambler_1",
+                "phase": "PLAYER_TURN",
+                "paused": False,
+                "status_message": "Alice (gambler_1) reconnected! Resuming game...",
+                "dealer": {"up_card": {"rank": "10", "suit": "HEARTS"}, "score": 10, "cards": []},
+                "players": [
+                    {"player_id": "gambler_1", "name": "Alice", "balance": 475,
+                     "connection_state": "CONNECTED",
+                     "hands": [{"cards": [{"rank": "A", "suit": "S"}, {"rank": "6", "suit": "C"}],
+                                "score": 17, "bet": 25, "status": "ACTIVE"}]},
+                    {"player_id": "gambler_2", "name": "Bob", "balance": 450,
+                     "connection_state": "CONNECTED",
+                     "hands": [{"cards": [{"rank": "8", "suit": "D"}, {"rank": "7", "suit": "H"}],
+                                "score": 15, "bet": 50, "status": "ACTIVE"}]},
+                ],
+                "current_turn": "gambler_1",
+            },
+        }
+        with patch("sys.stdout", new_callable=io.StringIO):
+            client.handle_reconnect_resume(msg, state, MagicMock())
+        self.assertEqual(state.player_id, "gambler_1")
+        self.assertEqual(state.balance, 475)
+        self.assertEqual(state.phase, client.ClientState.MY_TURN)
+
+    def test_handle_reconnect_resume_betting_prompts_bet_if_unready(self):
+        state = client.ClientState()
+        state.name = "Alice"
+        mock_sock = MagicMock()
+        msg = {
+            "msg_type": "STATE_UPDATE",
+            "player_id": "dealer",
+            "timestamp": 2,
+            "payload": {
+                "event": "STATE_RESUME",
+                "assigned_id": "gambler_1",
+                "phase": "BETTING",
+                "paused": False,
+                "dealer": {"up_card": None, "score": 0, "cards": []},
+                "players": [
+                    {"player_id": "gambler_1", "name": "Alice", "balance": 500, "ready": False, "hands": []},
+                    {"player_id": "gambler_2", "name": "Bob",   "balance": 500, "ready": True,  "hands": []},
+                ],
+                "current_turn": None,
+            },
+        }
+        with patch("sys.stdout", new_callable=io.StringIO), \
+             patch("builtins.input", return_value="50"):
+            client.handle_reconnect_resume(msg, state, mock_sock)
+        sent = json.loads(mock_sock.sendall.call_args[0][0].decode("utf-8").strip())
+        self.assertEqual(sent["msg_type"], "READY")
+        self.assertEqual(sent["payload"]["bet_amount"], 50)
+        self.assertEqual(state.phase, client.ClientState.WAITING)
 
 
 # ===========================================================================
